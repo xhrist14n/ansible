@@ -281,3 +281,22 @@
           - "Docker: installed"
           - "Kubernetes: kubectl installed"
           - "Minikube: installed"
+
+    # =============================================
+    # TASKFILE (TASK RUNNER)
+    # =============================================
+
+    - name: Download Taskfile installer
+      ansible.builtin.get_url:
+        url: https://taskfile.dev/install.sh
+        dest: /tmp/install-task.sh
+        mode: '0755'
+
+    - name: Install Taskfile
+      ansible.builtin.command:
+        cmd: sh /tmp/install-task.sh -b /usr/local/bin
+        creates: /usr/local/bin/task
+
+    - name: Verify Taskfile installation
+      ansible.builtin.command: task --version
+      changed_when: false
