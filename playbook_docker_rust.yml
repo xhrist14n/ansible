@@ -1,0 +1,283 @@
+## sudo ansible-playbook -i localhost, -c local /home/vagrant/playbook.yml
+---
+- name: Setup Docker, Kubernetes, Minikube, Python and Rust on Ubuntu 26.04
+  hosts: all
+  become: true
+  become_method: sudo
+
+  vars:
+    rust_user: vagrant
+    rust_home: /home/vagrant
+    python_venv: /home/vagrant/.venvs/default
+
+  tasks:
+
+    # =============================================
+    # SYSTEM DEPENDENCIES
+    # =============================================
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install system dependencies
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - wget
+          - unzip
+          - git
+          - build-essential
+          - pkg-config
+          - cmake
+          - clang
+          - libclang-dev
+          - libssl-dev
+          - libudev-dev
+          - protobuf-compiler
+          - libsqlite3-dev
+          - zlib1g-dev
+          - libpq-dev
+          - libcurl4-openssl-dev
+          - libxml2-dev
+        state: present
+
+    # =============================================
+    # DOCKER
+    # =============================================
+
+    - name: Download Docker install script
+      ansible.builtin.get_url:
+        url: https://get.docker.com
+        dest: /tmp/get-docker.sh
+        mode: '0755'
+
+    - name: Install Docker
+      ansible.builtin.command: sh /tmp/get-docker.sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: Ensure docker group exists
+      ansible.builtin.group:
+        name: docker
+        state: present
+
+    - name: Add current user to docker group
+      ansible.builtin.user:
+        name: "{{ ansible_user_id }}"
+        groups: docker
+        append: true
+
+    - name: Add vagrant user to docker group
+      ansible.builtin.user:
+        name: vagrant
+        groups: docker
+        append: true
+
+    - name: Start Docker service
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # =============================================
+    # KUBECTL
+    # =============================================
+
+    - name: Get stable kubectl version
+      ansible.builtin.shell: curl -fsSL https://dl.k8s.io/release/stable.txt
+      register: kubectl_version
+      changed_when: false
+
+    - name: Download kubectl
+      ansible.builtin.get_url:
+        url: "https://dl.k8s.io/release/{{ kubectl_version.stdout }}/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: '0755'
+
+    # =============================================
+    # MINIKUBE
+    # =============================================
+
+    - name: Download Minikube
+      ansible.builtin.get_url:
+        url: https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+        dest: /usr/local/bin/minikube
+        mode: '0755'
+
+    # =============================================
+    # FIREWALL
+    # =============================================
+
+    - name: Install UFW
+      ansible.builtin.apt:
+        name: ufw
+        state: present
+
+    - name: Allow application ports
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - '30000'
+        - '8088'
+        - '8000'
+        - '3000'
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
+        policy: allow
+
+    # =============================================
+    # PYTHON 3.14
+    # =============================================
+
+    - name: Install Python 3 and development tools
+      ansible.builtin.apt:
+        name:
+          - python3
+          - python3-full
+          - python3-dev
+          - python3-venv
+          - python3-pip
+        state: present
+
+    - name: Verify Python version
+      ansible.builtin.command: python3 --version
+      register: python_version
+      changed_when: false
+
+    - name: Display Python version
+      ansible.builtin.debug:
+        msg: "{{ python_version.stdout }}"
+
+    - name: Create Python virtual environment
+      ansible.builtin.command:
+        cmd: "python3 -m venv {{ python_venv }}"
+        creates: "{{ python_venv }}/bin/python"
+
+    - name: Install Python development packages
+      ansible.builtin.pip:
+        name:
+          - pip
+          - setuptools
+          - wheel
+        state: latest
+        virtualenv: "{{ python_venv }}"
+        virtualenv_command: python3 -m venv
+
+    - name: Ensure Python virtual environment ownership
+      ansible.builtin.file:
+        path: "{{ python_venv }}"
+        owner: "{{ rust_user }}"
+        group: "{{ rust_user }}"
+        recurse: true
+
+    # =============================================
+    # RUST TOOLCHAIN
+    # =============================================
+
+    - name: Download Rustup installer
+      ansible.builtin.get_url:
+        url: https://sh.rustup.rs
+        dest: /tmp/rustup-init.sh
+        mode: '0755'
+
+    - name: Install Rust using rustup
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command:
+        cmd: /tmp/rustup-init.sh -y --profile default
+      args:
+        creates: "{{ rust_home }}/.cargo/bin/rustc"
+
+    - name: Configure Rust stable toolchain
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command:
+        cmd: "{{ rust_home }}/.cargo/bin/rustup default stable"
+      changed_when: false
+
+    - name: Install Rust components
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command:
+        cmd: "{{ rust_home }}/.cargo/bin/rustup component add rustfmt clippy rust-analyzer"
+      register: rust_components
+      changed_when: "'is up to date' not in rust_components.stdout"
+
+    - name: Configure Cargo PATH
+      ansible.builtin.lineinfile:
+        path: "{{ rust_home }}/.bashrc"
+        line: 'export PATH="$HOME/.cargo/bin:$PATH"'
+        create: true
+        owner: "{{ rust_user }}"
+        group: "{{ rust_user }}"
+        mode: '0644'
+
+    # =============================================
+    # RUST CARGO UTILITIES
+    # =============================================
+
+    - name: Install Cargo utilities
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command:
+        cmd: "{{ rust_home }}/.cargo/bin/cargo install {{ item.name }}"
+        creates: "{{ rust_home }}/.cargo/bin/{{ item.binary }}"
+      loop:
+        - name: cargo-watch
+          binary: cargo-watch
+        - name: cargo-audit
+          binary: cargo-audit
+
+    # =============================================
+    # VERIFICATION
+    # =============================================
+
+    - name: Verify Rust compiler
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command: "{{ rust_home }}/.cargo/bin/rustc --version"
+      changed_when: false
+
+    - name: Verify Cargo
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command: "{{ rust_home }}/.cargo/bin/cargo --version"
+      changed_when: false
+
+    - name: Verify Rust formatter
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command: "{{ rust_home }}/.cargo/bin/rustfmt --version"
+      changed_when: false
+
+    - name: Verify Clippy
+      become_user: "{{ rust_user }}"
+      ansible.builtin.command: "{{ rust_home }}/.cargo/bin/cargo clippy --version"
+      changed_when: false
+
+    - name: Verify Docker
+      ansible.builtin.command: docker --version
+      changed_when: false
+
+    - name: Verify kubectl
+      ansible.builtin.command: kubectl version --client
+      changed_when: false
+
+    - name: Verify Minikube
+      ansible.builtin.command: minikube version
+      changed_when: false
+
+    - name: Display environment summary
+      ansible.builtin.debug:
+        msg:
+          - "Ubuntu 26.04 development environment installed"
+          - "Python: {{ python_version.stdout }}"
+          - "Python venv: {{ python_venv }}"
+          - "Rust: installed using rustup stable"
+          - "Cargo: installed"
+          - "Docker: installed"
+          - "Kubernetes: kubectl installed"
+          - "Minikube: installed"
